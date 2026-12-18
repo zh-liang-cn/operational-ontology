@@ -111,6 +111,7 @@ test('the tool surface is generated from the model — and contains no raw data 
     'search_order',
     'search_order_line',
     'search_product',
+    'ship_order',
     'traverse_customer_orders',
     'traverse_order_lines',
     'traverse_order_notes',
@@ -265,6 +266,47 @@ test('the system of record refuses a stale cancellation (guarded write-back)', a
   const payload = JSON.parse((result.content as any)[0].text)
   assert.equal(payload.error.code, 'WRITEBACK_FAILED')
   assert.equal(rt.get('Order', 'S-SO-77', { actor: 'user:hq' })!.properties.status, 'pending')
+})
+
+test('ship_order moves a pending order to shipped and writes both systems of record back', async () => {
+  const { client, rt, legacy } = await connectedClient()
+
+  // North order: integer status code 1 means shipped in the legacy schema.
+  const north = await client.callTool({ name: 'ship_order', arguments: { orderId: 'N-A-1002' } })
+  assert.equal(north.isError, undefined)
+  assert.equal(rt.get('Order', 'N-A-1002', { actor: 'user:hq' })!.properties.status, 'shipped')
+  assert.deepEqual(
+    legacy.north.prepare('SELECT stat FROM tbl_order WHERE order_no = ?').get('A-1002'),
+    { stat: 1 },
+  )
+
+  // South order: text status, upper-cased by the adapter.
+  const south = await client.callTool({ name: 'ship_order', arguments: { orderId: 'S-SO-77' } })
+  assert.equal(south.isError, undefined)
+  assert.equal(rt.get('Order', 'S-SO-77', { actor: 'user:hq' })!.properties.status, 'shipped')
+  assert.deepEqual(
+    legacy.south.prepare('SELECT ORDER_STATUS FROM SALES_ORDER WHERE ORDER_ID = ?').get('SO-77'),
+    { ORDER_STATUS: 'SHIPPED' },
+  )
+})
+
+test('ship_order refuses orders that are not pending, with machine-readable codes', async () => {
+  const { client, rt } = await connectedClient()
+
+  // Already shipped — the two shipped fixtures.
+  const doubleShip = await client.callTool({ name: 'ship_order', arguments: { orderId: 'N-A-1001' } })
+  assert.equal(doubleShip.isError, true)
+  assert.equal(JSON.parse((doubleShip.content as any)[0].text).error.code, 'ORDER_ALREADY_SHIPPED')
+
+  // Cancelled first, then an attempt to ship it — the state machine has no
+  // cancelled → shipped transition.
+  const cancel = await client.callTool({ name: 'cancel_order', arguments: { orderId: 'N-A-1002', reason: 'learning actions' } })
+  assert.equal(cancel.isError, undefined)
+  const shipCancelled = await client.callTool({ name: 'ship_order', arguments: { orderId: 'N-A-1002' } })
+  assert.equal(shipCancelled.isError, true)
+  assert.equal(JSON.parse((shipCancelled.content as any)[0].text).error.code, 'CANCELLED_ORDER_CANNOT_SHIP')
+  // A refused action changes nothing.
+  assert.equal(rt.get('Order', 'N-A-1002', { actor: 'user:hq' })!.properties.status, 'cancelled')
 })
 
 test('aggregate rejects property names the model does not define', async () => {

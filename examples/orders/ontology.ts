@@ -171,6 +171,35 @@ export const orders = defineOntology({
     }),
 
     /**
+     * The other half of the order lifecycle: move a pending order to shipped.
+     * Shipping is source-backed exactly like cancellation — the legacy ERP is
+     * the system of record, so the edit plan crosses the same write-back gate.
+     * The state machine is expressed as preconditions: only a pending order
+     * can ship, so double-shipping and shipping a cancelled order are refused
+     * at the model instead of being hoped against at every caller.
+     */
+    shipOrder: defineAction(objects, {
+      description: 'Ship a pending order. Already shipped or cancelled orders cannot ship.',
+      object: 'Order',
+      targetParam: 'orderId',
+      params: {
+        orderId: z.string(),
+      },
+      preconditions: [
+        ({ object }) =>
+          object.properties.status === 'shipped'
+            ? reject('ORDER_ALREADY_SHIPPED', `order ${object.pk} has already shipped`)
+            : undefined,
+        ({ object }) =>
+          object.properties.status === 'cancelled'
+            ? reject('CANCELLED_ORDER_CANNOT_SHIP', `order ${object.pk} is cancelled and cannot ship`)
+            : undefined,
+      ],
+      effects: ({ object }) => [modify(object, { status: 'shipped' })],
+      writeback: true,
+    }),
+
+    /**
      * A purely ontology-owned decision: neither legacy system has an assignee
      * column, so the ontology's own store is the system of record for it.
      * Note what this action does NOT touch — `status` is source-backed, and
