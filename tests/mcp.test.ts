@@ -96,25 +96,29 @@ test('the tool surface is generated from the model — and contains no raw data 
     'aggregate_customer',
     'aggregate_note',
     'aggregate_order',
+    'aggregate_order_line',
     'aggregate_product',
     'assign_order',
     'cancel_order',
     'get_customer',
     'get_note',
     'get_order',
+    'get_order_line',
     'get_product',
     'read_audit_log',
     'search_customer',
     'search_note',
     'search_order',
+    'search_order_line',
     'search_product',
     'traverse_customer_orders',
+    'traverse_order_lines',
     'traverse_order_notes',
-    'traverse_order_products',
-    'pivot_customer_orders', 'pivot_order_notes', 'pivot_order_products',
-    'union_customer', 'union_note', 'union_order', 'union_product',
-    'intersect_customer', 'intersect_note', 'intersect_order', 'intersect_product',
-    'subtract_customer', 'subtract_note', 'subtract_order', 'subtract_product',
+    'traverse_product_lines',
+    'pivot_customer_orders', 'pivot_order_lines', 'pivot_order_notes', 'pivot_product_lines',
+    'union_customer', 'union_note', 'union_order', 'union_order_line', 'union_product',
+    'intersect_customer', 'intersect_note', 'intersect_order', 'intersect_order_line', 'intersect_product',
+    'subtract_customer', 'subtract_note', 'subtract_order', 'subtract_order_line', 'subtract_product',
   ].sort())
   for (const name of tools) {
     assert.ok(!/sql|query_raw|update_|insert_|delete_/.test(name), `unexpected raw access tool: ${name}`)
@@ -155,6 +159,49 @@ test('an agent can read the model through search and traversal', async () => {
     const invalid = await client.callTool({ name: 'traverse_customer_orders', arguments: args })
     assert.equal(invalid.isError, true)
   }
+})
+
+test('line quantities are reachable through MCP alone — qty lives on the reified OrderLine', async () => {
+  const { client, rt } = await connectedClient()
+  const call = async (name: string, args: Record<string, unknown>) => {
+    const result = await client.callTool({ name, arguments: args })
+    assert.notEqual(result.isError, true, JSON.stringify(result))
+    return JSON.parse((result.content as Array<{ type: 'text'; text: string }>)[0].text)
+  }
+
+  // The line is a first-class object with its own qty — no fixture or SQL
+  // access is needed to answer "how many does this order demand?".
+  const allLines = await call('search_order_line', {})
+  const byId = new Map<string, { qty: number }>(
+    allLines.objects.map((line: any) => [line.pk, line.properties] as const),
+  )
+  assert.equal(byId.get('L-N-A-1002-ITM-101')?.qty, 3)
+  assert.equal(byId.get('L-S-SO-77-ITM-100')?.qty, 1)
+  assert.equal(byId.get('L-S-SO-77-ITM-102')?.qty, 2)
+
+  // First hop: Order → its lines, each carrying the demanded quantity.
+  const lines = await call('pivot_order_lines', { source: { type: 'Order', pks: ['S-SO-77'] } })
+  assert.deepEqual(lines.objects.map((line: any) => line.pk).sort(), ['L-S-SO-77-ITM-100', 'L-S-SO-77-ITM-102'])
+  assert.equal(lines.objects.reduce((sum: number, line: any) => sum + line.properties.qty, 0), 3)
+
+  // Second hop: the line references exactly one product (reverse on productLines).
+  const monitorLine = lines.objects.find((line: any) => line.pk === 'L-S-SO-77-ITM-100')
+  const product = await call('traverse_product_lines', { source: monitorLine, direction: 'reverse' })
+  assert.equal(product.objects[0].pk, 'ITM-100')
+
+  // Forward from the product: every line demanding this monitor, across both systems.
+  const monitorLines = await call('pivot_product_lines', { source: { type: 'Product', pks: ['ITM-100'] } })
+  assert.deepEqual(monitorLines.objects.map((line: any) => line.pk).sort(), [
+    'L-N-A-1001-ITM-100', 'L-S-SO-77-ITM-100', 'L-S-SO-79-ITM-100',
+  ])
+
+  // Line visibility mirrors Order visibility: a north rep cannot reach south lines,
+  // so the reified object does not open a hole around the order-level boundary.
+  const northRep = { actor: 'user:north-sales' }
+  const visible = rt.search('OrderLine', northRep)
+  assert.ok(visible.objects.length > 0)
+  assert.ok(visible.objects.every((line) => line.properties.sourceSystem === 'north'))
+  assert.equal(rt.get('OrderLine', 'L-S-SO-77-ITM-100', northRep), undefined)
 })
 
 test('MCP same-type links expose a required direction and validate it', async () => {

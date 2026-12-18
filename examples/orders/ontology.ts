@@ -59,6 +59,31 @@ const objects = {
     source: 'south.ITEM_MASTER',
   }),
 
+  OrderLine: defineObject({
+    description:
+      'One line of a sales order: a quantity of one product. Both legacy systems keep line '
+      + 'items in their own tables, so a line is a business entity with its own identity, not a '
+      + 'bare Order → Product connection — its qty cannot live on a link (link properties are '
+      + 'unsupported; see docs/IMPLEMENTATION.md).',
+    primaryKey: 'id',
+    // Same row-level boundary as Order: a line belongs to exactly one legacy
+    // system, and link traversal re-applies the endpoint's own visibility,
+    // so without this slot a sales rep could read the other system's lines.
+    visibility: ({ object, actor }) =>
+      actor === `user:${object.properties.sourceSystem}-sales` ||
+      actor === 'user:hq' ||
+      actor.startsWith('agent:') ||
+      actor.startsWith('system:'),
+    properties: {
+      id: z.string(),
+      // The quantity is the line's own state: it describes neither the whole
+      // order nor the product, but this order's demand for this product.
+      qty: z.number().int().positive(),
+      sourceSystem: z.enum(['north', 'south']),
+    },
+    source: 'north.tbl_order_line ∪ south.ORDER_LINE',
+  }),
+
   Note: defineObject({
     description: 'A triage note — state no source system has a table for',
     primaryKey: 'id',
@@ -87,11 +112,23 @@ export const orders = defineOntology({
       // is represented once, as a link — not duplicated as a property.
       via: 'foreign key (north.tbl_order.cust_cd ∪ south.SALES_ORDER.CUST_ID)',
     }),
-    orderProducts: defineLink({
+    // The reified line sits between Order and Product. The old many-to-many
+    // link could only say "this order contains that product"; the two
+    // one-to-many links preserve how many.
+    orderLines: defineLink({
       from: 'Order',
-      to: 'Product',
-      kind: 'many-to-many',
-      via: 'join tables (north.tbl_order_line ∪ south.ORDER_LINE)',
+      to: 'OrderLine',
+      kind: 'one-to-many',
+      via: 'line tables (north.tbl_order_line.order_no ∪ south.ORDER_LINE.ORDER_ID)',
+    }),
+    // A product appears on many lines; each line references exactly one
+    // product. One-to-many with Product on the "one" side, mirroring
+    // orderLines — the line is the "many" end of both relationships.
+    productLines: defineLink({
+      from: 'Product',
+      to: 'OrderLine',
+      kind: 'one-to-many',
+      via: 'line tables (north.tbl_order_line.item_cd ∪ south.ORDER_LINE.ITEM_ID)',
     }),
     orderNotes: defineLink({
       from: 'Order',

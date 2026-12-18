@@ -62,23 +62,39 @@ export function integrate({ north, south }: LegacyDbs) {
     .all()
     .map((r: any) => ({ id: r.ITEM_ID as string, name: r.ITEM_NAME as string, stock: r.STOCK_QTY as number }))
 
-  // Links — the FK becomes customerOrders, the join tables become orderProducts.
-  // The line items' qty stays in the data layer for now: link properties are a
-  // declared limit (see "Current limits" in docs/IMPLEMENTATION.md).
+  // Order lines — reified as their own object. The line tables carry qty,
+  // which a bare link cannot hold (link properties are unsupported; see
+  // "Current limits" in docs/IMPLEMENTATION.md). Neither legacy table gives a
+  // line its own ID, so the line's natural key (order + item) becomes one.
+  const northLines = north.prepare('SELECT order_no, item_cd, qty FROM tbl_order_line').all().map((r: any) => ({
+    id: `L-N-${r.order_no}-${r.item_cd}`,
+    orderId: `N-${r.order_no}`,
+    productId: r.item_cd as string,
+    qty: r.qty as number,
+    sourceSystem: 'north' as const,
+  }))
+  const southLines = south.prepare('SELECT ORDER_ID, ITEM_ID, QTY FROM ORDER_LINE').all().map((r: any) => ({
+    id: `L-S-${r.ORDER_ID}-${r.ITEM_ID}`,
+    orderId: `S-${r.ORDER_ID}`,
+    productId: r.ITEM_ID as string,
+    qty: r.QTY as number,
+    sourceSystem: 'south' as const,
+  }))
+  const orderLines = [...northLines, ...southLines]
+
+  // Links — the FK becomes customerOrders; each line table yields two
+  // one-to-many links with the line on the "many" side of both.
   const customerOrders = orders.map((o): [string, string] => [o.customerId, o.row.id])
-  const orderProducts: Array<[string, string]> = [
-    ...north.prepare('SELECT order_no, item_cd FROM tbl_order_line').all().map((r: any): [string, string] => [
-      `N-${r.order_no}`,
-      r.item_cd as string,
-    ]),
-    ...south.prepare('SELECT ORDER_ID, ITEM_ID FROM ORDER_LINE').all().map((r: any): [string, string] => [
-      `S-${r.ORDER_ID}`,
-      r.ITEM_ID as string,
-    ]),
-  ]
+  const orderLineLinks: Array<[string, string]> = orderLines.map((line) => [line.orderId, line.id])
+  const productLineLinks: Array<[string, string]> = orderLines.map((line) => [line.productId, line.id])
 
   return {
-    objects: { Customer: customers, Order: orders.map((o) => o.row), Product: products },
-    links: { customerOrders, orderProducts },
+    objects: {
+      Customer: customers,
+      Order: orders.map((o) => o.row),
+      Product: products,
+      OrderLine: orderLines.map(({ id, qty, sourceSystem }) => ({ id, qty, sourceSystem })),
+    },
+    links: { customerOrders, orderLines: orderLineLinks, productLines: productLineLinks },
   }
 }

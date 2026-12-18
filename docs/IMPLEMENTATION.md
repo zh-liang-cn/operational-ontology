@@ -248,6 +248,6 @@ Snapshot semantics, per loaded type: replace the base, reapply the edit layer. T
 ## Current limits
 
 - Creation requires an ID known before write-back; source-generated IDs and returned source values are unsupported.
-- Object deletion, link properties and composite keys are unsupported. Quantities or timestamps on a relationship can be represented by a separate object, as in the factory's shipment lines and finance's transfers.
+- Object deletion, link properties and composite keys are unsupported. Quantities or timestamps on a relationship can be represented by a separate object, as in the factory's shipment lines, finance's transfers, and the orders example's order lines.
 - Nested properties follow their Zod schemas and are not made strict by the runtime.
 - Queries use the local SQLite snapshot, with no pagination or result cap. Saved/lazy queries, automatic path history, recursive exploration, arbitrary transforms, joins, federation and runtime schema evolution are outside the implemented API.

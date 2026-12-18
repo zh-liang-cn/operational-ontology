@@ -27,7 +27,8 @@ rt.load(snapshot)
 log(
   `indexed: ${snapshot.objects.Customer.length} customers, ` +
     `${snapshot.objects.Order.length} orders, ${snapshot.objects.Product.length} products, ` +
-    `${snapshot.links.customerOrders.length + snapshot.links.orderProducts.length} link rows`,
+    `${snapshot.objects.OrderLine.length} order lines, ` +
+    `${snapshot.links.customerOrders.length + snapshot.links.orderLines.length + snapshot.links.productLines.length} link rows`,
 )
 log('declared semantics:', rt.declarations)
 
@@ -42,8 +43,15 @@ for (const o of yamadaOrders.objects) {
   log(`  ${o.pk}  ${(o.properties.status as string).padEnd(9)} ¥${o.properties.total}`)
 }
 const keyboard = rt.get('Product', 'ITM-101', hq)!
-const keyboardOrders = rt.traverse(keyboard, 'orderProducts', hq)
-trace('Traverse orderProducts (reverse): Keyboard → orders containing it', { product: keyboard }, keyboardOrders)
+const keyboardLines = rt.traverse(keyboard, 'productLines', hq)
+trace('Traverse productLines (forward): Keyboard → the order lines that demand it, each with its own qty', { product: keyboard }, keyboardLines)
+const keyboardOrders = rt.pivot(keyboardLines, 'orderLines', { ...hq, direction: 'reverse' })
+trace('Pivot orderLines (reverse): those lines → the orders containing the keyboard', { lines: keyboardLines }, keyboardOrders)
+log(`orders containing ${keyboard.properties.name}, with per-line quantities:`)
+for (const line of keyboardLines.objects) {
+  const order = rt.traverse(line, 'orderLines', { ...hq, direction: 'reverse' }).objects[0]
+  log(`  ${order.pk}  qty ${line.properties.qty}`)
+}
 const byRegion = new Map<string, { count: number; sum: number }>()
 const customers = rt.search('Customer', hq)
 trace('Search Customer: collect pending order value by customer region', {}, customers)
