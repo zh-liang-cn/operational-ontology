@@ -5,25 +5,23 @@
  *   → read through the model → write through actions → watch a business rule
  *   refuse a write → watch an allowed write reach the system of record.
  */
-import Database from 'better-sqlite3'
-import { createRuntime } from '../../src/core.js'
-import { createFixtures } from './fixtures.js'
 import { integrate } from './integrate.js'
-import { orders } from './ontology.js'
-import { createErpAdapter } from './erp-adapter.js'
+import { createOrders } from './runtime.js'
 import { heading as h, log, pause, trace } from '../demo-output.js'
+
+// Wiring (fixtures → ontology → in-memory store) lives in runtime.ts, the
+// same seam the MCP server uses. The legacy handles stay available for the
+// physical-layer view and the write-back demonstrations below.
+const { rt, legacy } = createOrders()
 
 // ── 1. The physical layer exists first ──────────────────────────────────
 h('1. Physical data (before any ontology)')
-const legacy = createFixtures()
 log('north.tbl_order:      ', legacy.north.prepare('SELECT * FROM tbl_order').all())
 log('south.SALES_ORDER:    ', legacy.south.prepare('SELECT * FROM SALES_ORDER').all())
 
 // ── 2. Integrate + index (the data-layer hand-off) ──────────────────────
 h('2. Integrate and index into the ontology store')
 const snapshot = integrate(legacy)
-const rt = createRuntime(orders, new Database(':memory:'), { writeback: createErpAdapter(legacy) })
-rt.load(snapshot)
 log(
   `indexed: ${snapshot.objects.Customer.length} customers, ` +
     `${snapshot.objects.Order.length} orders, ${snapshot.objects.Product.length} products, ` +

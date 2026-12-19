@@ -10,18 +10,11 @@
  * Over stdio all callers collapse to a single identity; set OO_AGENT to name
  * the agent this server instance serves (actor becomes `agent:<name>`).
  */
-import Database from 'better-sqlite3'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
-import { createRuntime } from '../../src/core.js'
 import { buildMcpServer } from '../../src/mcp.js'
-import { createFixtures } from './fixtures.js'
-import { integrate } from './integrate.js'
-import { orders } from './ontology.js'
-import { createErpAdapter } from './erp-adapter.js'
+import { createOrders } from './runtime.js'
 
-const legacy = createFixtures()
-const rt = createRuntime(orders, new Database(':memory:'), { writeback: createErpAdapter(legacy) })
-rt.load(integrate(legacy))
+const { rt } = createOrders()
 
 await buildMcpServer(rt, { agent: process.env.OO_AGENT }).connect(new StdioServerTransport())
 console.error('operational-ontology: orders ontology served over stdio')

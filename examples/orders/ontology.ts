@@ -4,7 +4,18 @@
  * with the business rules attached to the verbs.
  */
 import { z } from 'zod'
-import { create, defineAction, defineLink, defineObject, defineOntology, link, modify, reject } from '../../src/core.js'
+import {
+  create, defineAction, defineLink, defineObject, defineOntology, link, modify, reject,
+  type Runtime,
+} from '../../src/core.js'
+
+/**
+ * The read-only surface business rules may use. Mirroring the factory example:
+ * rules need current related objects, so they receive the runtime's read
+ * methods — never its write path. The getter is resolved after the runtime is
+ * constructed (see runtime.ts).
+ */
+type OrdersRead = Pick<Runtime, 'get' | 'traverse' | 'pivot' | 'filter' | 'intersect'>
 
 const objects = {
   Customer: defineObject({
@@ -98,7 +109,8 @@ const objects = {
   }),
 }
 
-export const orders = defineOntology({
+export function createOrdersOntology(read: () => OrdersRead) {
+  return defineOntology({
   name: 'orders',
 
   objects,
@@ -194,6 +206,29 @@ export const orders = defineOntology({
           object.properties.status === 'cancelled'
             ? reject('CANCELLED_ORDER_CANNOT_SHIP', `order ${object.pk} is cancelled and cannot ship`)
             : undefined,
+        // A cross-object rule: the order can ship only if every line's
+        // product has enough stock. The read getter reaches related objects
+        // under this caller's actor — the rule sees no more than the caller
+        // may see, and still cannot write anything.
+        ({ object, actor }) => {
+          const r = read()
+          const lines = r.traverse(object, 'orderLines', { actor })
+          for (const line of lines.objects) {
+            const products = r.traverse(line, 'productLines', { actor, direction: 'reverse' })
+            const product = products.objects[0]
+            if (!product) {
+              return reject('BROKEN_ORDER_LINE', `line ${line.pk} references no product`)
+            }
+            const { qty } = line.properties as { qty: number }
+            const { stock, name } = product.properties as { stock: number; name: string }
+            if (stock < qty) {
+              return reject(
+                'INSUFFICIENT_STOCK',
+                `order ${object.pk} cannot ship: ${name} stock ${stock} < required ${qty} (line ${line.pk})`,
+              )
+            }
+          }
+        },
       ],
       effects: ({ object }) => [modify(object, { status: 'shipped' })],
       writeback: true,
@@ -253,4 +288,7 @@ export const orders = defineOntology({
       ],
     }),
   },
-})
+  })
+}
+
+export type Orders = ReturnType<typeof createOrdersOntology>

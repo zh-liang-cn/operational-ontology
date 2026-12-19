@@ -11,9 +11,8 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { createRuntime, defineAction, defineLink, defineObject, defineOntology } from '../src/core.js'
 import { buildMcpServer } from '../src/mcp.js'
 import { createFixtures } from './helpers/tmp-fixtures.js'
+import { createOrders } from '../examples/orders/runtime.js'
 import { integrate } from '../examples/orders/integrate.js'
-import { orders } from '../examples/orders/ontology.js'
-import { createErpAdapter } from '../examples/orders/erp-adapter.js'
 import pkg from '../package.json' with { type: 'json' }
 
 test('MCP clients filter locally and pass IDs to tools that reload visible members', async (t) => {
@@ -72,8 +71,7 @@ test('MCP clients filter locally and pass IDs to tools that reload visible membe
 
 async function connectedClient() {
   const legacy = createFixtures()
-  const rt = createRuntime(orders, new Database(':memory:'), { writeback: createErpAdapter(legacy) })
-  rt.load(integrate(legacy))
+  const { rt } = createOrders(legacy)
 
   const server = buildMcpServer(rt)
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
@@ -307,6 +305,33 @@ test('ship_order refuses orders that are not pending, with machine-readable code
   assert.equal(JSON.parse((shipCancelled.content as any)[0].text).error.code, 'CANCELLED_ORDER_CANNOT_SHIP')
   // A refused action changes nothing.
   assert.equal(rt.get('Order', 'N-A-1002', { actor: 'user:hq' })!.properties.status, 'cancelled')
+})
+
+test('ship_order enforces stock through a cross-object precondition', async () => {
+  const { client, rt, legacy } = await connectedClient()
+
+  // N-A-1002 demands Keyboard x3. Drop the ERP stock below that, then re-index
+  // so the ontology's Product snapshot reflects the system of record.
+  legacy.south.prepare("UPDATE ITEM_MASTER SET STOCK_QTY = 2 WHERE ITEM_ID = 'ITM-101'").run()
+  rt.load(integrate(legacy))
+
+  const refused = await client.callTool({ name: 'ship_order', arguments: { orderId: 'N-A-1002' } })
+  assert.equal(refused.isError, true)
+  const payload = JSON.parse((refused.content as any)[0].text)
+  assert.equal(payload.error.code, 'INSUFFICIENT_STOCK')
+  assert.match(payload.error.message, /ITM-101|Keyboard/)
+  // The rule fires before any edit or write-back: nothing moved.
+  assert.equal(rt.get('Order', 'N-A-1002', { actor: 'user:hq' })!.properties.status, 'pending')
+  assert.deepEqual(
+    legacy.north.prepare('SELECT stat FROM tbl_order WHERE order_no = ?').get('A-1002'),
+    { stat: 0 },
+  )
+
+  // An order whose products remain stocked is unaffected by the rule:
+  // N-A-1003 only needs Mouse x1, whose stock is untouched.
+  const allowed = await client.callTool({ name: 'ship_order', arguments: { orderId: 'N-A-1003' } })
+  assert.equal(allowed.isError, undefined)
+  assert.equal(rt.get('Order', 'N-A-1003', { actor: 'user:hq' })!.properties.status, 'shipped')
 })
 
 test('aggregate rejects property names the model does not define', async () => {
