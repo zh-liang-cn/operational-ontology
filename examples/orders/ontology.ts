@@ -90,8 +90,14 @@ const objects = {
       // The quantity is the line's own state: it describes neither the whole
       // order nor the product, but this order's demand for this product.
       qty: z.number().int().positive(),
+      // How many of this line have actually been fulfilled. Neither legacy
+      // system tracks partial fulfilment, so the ontology owns this value:
+      // no snapshot may supply it, it starts at 0, and it survives re-index
+      // through the overlay.
+      fulfilledQty: z.number().int().nonnegative(),
       sourceSystem: z.enum(['north', 'south']),
     },
+    owned: { fulfilledQty: 0 },
     source: 'north.tbl_order_line ∪ south.ORDER_LINE',
   }),
 
@@ -229,9 +235,71 @@ export function createOrdersOntology(read: () => OrdersRead) {
             }
           }
         },
+        // Fulfilment completeness: shipping is the source-backed confirmation
+        // that every line has been fulfilled. Line fulfilment is ontology-owned,
+        // so it cannot live in this action's plan (MIXED_AUTHORITY) — instead
+        // the rule reads the lines' state and requires them all complete. The
+        // workflow is therefore two actions on opposite sides of the authority
+        // line: fulfillOrderLine (ontology) until complete, then shipOrder.
+        ({ object, actor }) => {
+          const lines = read().traverse(object, 'orderLines', { actor })
+          if (lines.objects.length === 0) {
+            return reject('ORDER_HAS_NO_LINES', `order ${object.pk} has no order lines to fulfil`)
+          }
+          const unfinished = lines.objects.filter((line) => {
+            const props = line.properties as { fulfilledQty: number; qty: number }
+            return props.fulfilledQty < props.qty
+          })
+          if (unfinished.length > 0) {
+            return reject(
+              'ORDER_NOT_FULLY_FULFILLED',
+              `order ${object.pk} has ${unfinished.length} unfulfilled line(s); `
+                + `fulfil them before shipping (e.g. ${unfinished[0].pk})`,
+            )
+          }
+        },
       ],
       effects: ({ object }) => [modify(object, { status: 'shipped' })],
       writeback: true,
+    }),
+
+    /**
+     * Partial fulfilment at line granularity. The legacy systems only model a
+     * whole-order status, so the running fulfilledQty is ontology-owned state
+     * with no write-back. A numeric invariant — never fulfil more than the
+     * line demanded — replaces the state-machine preconditions of shipOrder.
+     */
+    fulfillOrderLine: defineAction(objects, {
+      description: 'Fulfil part of an order line. Cumulative quantity cannot exceed its qty.',
+      object: 'OrderLine',
+      targetParam: 'lineId',
+      params: {
+        lineId: z.string(),
+        shipQty: z.number().int().positive(),
+      },
+      preconditions: [
+        ({ object, params }) => {
+          const next = object.properties.fulfilledQty + params.shipQty
+          if (next > object.properties.qty) {
+            return reject(
+              'OVERFULFILLMENT',
+              `line ${object.pk}: would fulfil ${next}, exceeding qty ${object.properties.qty}`,
+            )
+          }
+        },
+        // A line of a cancelled order must not move — reaching the parent
+        // order reuses the injected read interface from the stock rule.
+        ({ object, actor }) => {
+          const orders = read().traverse(object, 'orderLines', { actor, direction: 'reverse' })
+          const order = orders.objects[0]
+          if (order && order.properties.status === 'cancelled') {
+            return reject('CANCELLED_ORDER_LINE', `line ${object.pk} belongs to cancelled order ${order.pk}`)
+          }
+        },
+      ],
+      effects: ({ object, params }) => [
+        modify(object, { fulfilledQty: object.properties.fulfilledQty + params.shipQty }),
+      ],
     }),
 
     /**

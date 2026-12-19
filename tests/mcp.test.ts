@@ -98,6 +98,7 @@ test('the tool surface is generated from the model — and contains no raw data 
     'aggregate_product',
     'assign_order',
     'cancel_order',
+    'fulfill_order_line',
     'get_customer',
     'get_note',
     'get_order',
@@ -266,10 +267,61 @@ test('the system of record refuses a stale cancellation (guarded write-back)', a
   assert.equal(rt.get('Order', 'S-SO-77', { actor: 'user:hq' })!.properties.status, 'pending')
 })
 
+// Fulfil every line of an order to its full qty through the MCP surface —
+// the required workflow before ship_order under the fulfilment-completeness rule.
+async function fulfilAllLines(client: Awaited<ReturnType<typeof connectedClient>>['client'], orderId: string) {
+  const pivot = await client.callTool({ name: 'pivot_order_lines', arguments: { source: { type: 'Order', pks: [orderId] } } })
+  const lines = JSON.parse((pivot.content as any)[0].text).objects as Array<{ pk: string; properties: { qty: number } }>
+  for (const line of lines) {
+    const r = await client.callTool({ name: 'fulfill_order_line', arguments: { lineId: line.pk, shipQty: line.properties.qty } })
+    assert.notEqual(r.isError, true, JSON.stringify(r))
+  }
+}
+
+test('fulfill_order_line records partial fulfilment as ontology-owned state', async () => {
+  const { client, rt, legacy } = await connectedClient()
+  const lineId = 'L-N-A-1002-ITM-101' // Keyboard x3 on N-A-1002
+
+  const partial = await client.callTool({ name: 'fulfill_order_line', arguments: { lineId, shipQty: 1 } })
+  assert.equal(partial.isError, undefined)
+  assert.equal(rt.get('OrderLine', lineId, { actor: 'user:hq' })!.properties.fulfilledQty, 1)
+
+  // Numeric invariant: cumulative fulfilment cannot exceed qty.
+  const over = await client.callTool({ name: 'fulfill_order_line', arguments: { lineId, shipQty: 3 } })
+  assert.equal(over.isError, true)
+  assert.equal(JSON.parse((over.content as any)[0].text).error.code, 'OVERFULFILLMENT')
+  assert.equal(rt.get('OrderLine', lineId, { actor: 'user:hq' })!.properties.fulfilledQty, 1) // unchanged
+
+  // Ontology-owned state survives a full re-index of the source snapshot.
+  rt.load(integrate(legacy))
+  assert.equal(rt.get('OrderLine', lineId, { actor: 'user:hq' })!.properties.fulfilledQty, 1)
+
+  // Lines of a cancelled order are frozen.
+  await client.callTool({ name: 'cancel_order', arguments: { orderId: 'N-A-1002', reason: 'learning fulfilment' } })
+  const frozen = await client.callTool({ name: 'fulfill_order_line', arguments: { lineId, shipQty: 1 } })
+  assert.equal(frozen.isError, true)
+  assert.equal(JSON.parse((frozen.content as any)[0].text).error.code, 'CANCELLED_ORDER_LINE')
+})
+
+test('ship_order requires every line fully fulfilled before the source-backed status change', async () => {
+  const { client, rt } = await connectedClient()
+
+  const early = await client.callTool({ name: 'ship_order', arguments: { orderId: 'S-SO-77' } })
+  assert.equal(early.isError, true)
+  assert.equal(JSON.parse((early.content as any)[0].text).error.code, 'ORDER_NOT_FULLY_FULFILLED')
+  assert.equal(rt.get('Order', 'S-SO-77', { actor: 'user:hq' })!.properties.status, 'pending')
+
+  await fulfilAllLines(client, 'S-SO-77')
+  const allowed = await client.callTool({ name: 'ship_order', arguments: { orderId: 'S-SO-77' } })
+  assert.equal(allowed.isError, undefined)
+  assert.equal(rt.get('Order', 'S-SO-77', { actor: 'user:hq' })!.properties.status, 'shipped')
+})
+
 test('ship_order moves a pending order to shipped and writes both systems of record back', async () => {
   const { client, rt, legacy } = await connectedClient()
 
   // North order: integer status code 1 means shipped in the legacy schema.
+  await fulfilAllLines(client, 'N-A-1002')
   const north = await client.callTool({ name: 'ship_order', arguments: { orderId: 'N-A-1002' } })
   assert.equal(north.isError, undefined)
   assert.equal(rt.get('Order', 'N-A-1002', { actor: 'user:hq' })!.properties.status, 'shipped')
@@ -279,6 +331,7 @@ test('ship_order moves a pending order to shipped and writes both systems of rec
   )
 
   // South order: text status, upper-cased by the adapter.
+  await fulfilAllLines(client, 'S-SO-77')
   const south = await client.callTool({ name: 'ship_order', arguments: { orderId: 'S-SO-77' } })
   assert.equal(south.isError, undefined)
   assert.equal(rt.get('Order', 'S-SO-77', { actor: 'user:hq' })!.properties.status, 'shipped')
@@ -329,6 +382,7 @@ test('ship_order enforces stock through a cross-object precondition', async () =
 
   // An order whose products remain stocked is unaffected by the rule:
   // N-A-1003 only needs Mouse x1, whose stock is untouched.
+  await fulfilAllLines(client, 'N-A-1003')
   const allowed = await client.callTool({ name: 'ship_order', arguments: { orderId: 'N-A-1003' } })
   assert.equal(allowed.isError, undefined)
   assert.equal(rt.get('Order', 'N-A-1003', { actor: 'user:hq' })!.properties.status, 'shipped')
