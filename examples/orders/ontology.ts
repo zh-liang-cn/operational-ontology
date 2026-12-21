@@ -5,17 +5,9 @@
  */
 import { z } from 'zod'
 import {
-  create, defineAction, defineLink, defineObject, defineOntology, link, modify, reject,
-  type Runtime,
+  create, defineAction, defineFunction, defineLink, defineObject, defineOntology, link, modify, reject,
 } from '../../src/core.js'
-
-/**
- * The read-only surface business rules may use. Mirroring the factory example:
- * rules need current related objects, so they receive the runtime's read
- * methods — never its write path. The getter is resolved after the runtime is
- * constructed (see runtime.ts).
- */
-type OrdersRead = Pick<Runtime, 'get' | 'traverse' | 'pivot' | 'filter' | 'intersect'>
+import { assessShipment, firstBlocker, type OrdersRead } from './readiness.js'
 
 const objects = {
   Customer: defineObject({
@@ -212,52 +204,10 @@ export function createOrdersOntology(read: () => OrdersRead) {
           object.properties.status === 'cancelled'
             ? reject('CANCELLED_ORDER_CANNOT_SHIP', `order ${object.pk} is cancelled and cannot ship`)
             : undefined,
-        // A cross-object rule: the order can ship only if every line's
-        // product has enough stock. The read getter reaches related objects
-        // under this caller's actor — the rule sees no more than the caller
-        // may see, and still cannot write anything.
-        ({ object, actor }) => {
-          const r = read()
-          const lines = r.traverse(object, 'orderLines', { actor })
-          for (const line of lines.objects) {
-            const products = r.traverse(line, 'productLines', { actor, direction: 'reverse' })
-            const product = products.objects[0]
-            if (!product) {
-              return reject('BROKEN_ORDER_LINE', `line ${line.pk} references no product`)
-            }
-            const { qty } = line.properties as { qty: number }
-            const { stock, name } = product.properties as { stock: number; name: string }
-            if (stock < qty) {
-              return reject(
-                'INSUFFICIENT_STOCK',
-                `order ${object.pk} cannot ship: ${name} stock ${stock} < required ${qty} (line ${line.pk})`,
-              )
-            }
-          }
-        },
-        // Fulfilment completeness: shipping is the source-backed confirmation
-        // that every line has been fulfilled. Line fulfilment is ontology-owned,
-        // so it cannot live in this action's plan (MIXED_AUTHORITY) — instead
-        // the rule reads the lines' state and requires them all complete. The
-        // workflow is therefore two actions on opposite sides of the authority
-        // line: fulfillOrderLine (ontology) until complete, then shipOrder.
-        ({ object, actor }) => {
-          const lines = read().traverse(object, 'orderLines', { actor })
-          if (lines.objects.length === 0) {
-            return reject('ORDER_HAS_NO_LINES', `order ${object.pk} has no order lines to fulfil`)
-          }
-          const unfinished = lines.objects.filter((line) => {
-            const props = line.properties as { fulfilledQty: number; qty: number }
-            return props.fulfilledQty < props.qty
-          })
-          if (unfinished.length > 0) {
-            return reject(
-              'ORDER_NOT_FULLY_FULFILLED',
-              `order ${object.pk} has ${unfinished.length} unfulfilled line(s); `
-                + `fulfil them before shipping (e.g. ${unfinished[0].pk})`,
-            )
-          }
-        },
+        // Stock coverage and fulfilment completeness, computed once in
+        // readiness.ts and shared with the shipmentReadiness Function, so
+        // what an agent can query is exactly what this gate enforces.
+        ({ object, actor }) => firstBlocker(assessShipment(read(), object, actor)),
       ],
       effects: ({ object }) => [modify(object, { status: 'shipped' })],
       writeback: true,
@@ -354,6 +304,30 @@ export function createOrdersOntology(read: () => OrdersRead) {
         }),
         link('orderNotes', object.pk, params.noteId),
       ],
+    }),
+  },
+
+  functions: {
+    /**
+     * Read-only answer to "can this order ship yet?". Returns every blocker
+     * plus per-line facts, so an agent can explain what remains without
+     * attempting the write. Status transitions (already shipped/cancelled)
+     * stay with shipOrder's state-machine preconditions.
+     */
+    shipmentReadiness: defineFunction({
+      description:
+        'Check whether an order is ready to ship: per-line stock coverage and fulfilment progress. '
+        + 'Returns ready, all blockers with machine-readable codes, and line details. Does not change state.',
+      params: { orderId: z.string() },
+      run: ({ params, actor }) => {
+        const order = read().get('Order', params.orderId, { actor })
+        if (!order) {
+          // Same treatment as a hidden/missing action target: do not reveal
+          // whether an order exists but is outside this actor's visibility.
+          throw new Error(`Order/${params.orderId} does not exist`)
+        }
+        return assessShipment(read(), order, actor)
+      },
     }),
   },
   })

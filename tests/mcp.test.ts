@@ -111,6 +111,7 @@ test('the tool surface is generated from the model — and contains no raw data 
     'search_order_line',
     'search_product',
     'ship_order',
+    'shipment_readiness',
     'traverse_customer_orders',
     'traverse_order_lines',
     'traverse_order_notes',
@@ -386,6 +387,51 @@ test('ship_order enforces stock through a cross-object precondition', async () =
   const allowed = await client.callTool({ name: 'ship_order', arguments: { orderId: 'N-A-1003' } })
   assert.equal(allowed.isError, undefined)
   assert.equal(rt.get('Order', 'N-A-1003', { actor: 'user:hq' })!.properties.status, 'shipped')
+})
+
+test('shipment_readiness is a read-only function that reports every blocker', async () => {
+  const { client, rt, legacy } = await connectedClient()
+  const call = async (orderId: string) => {
+    const result = await client.callTool({ name: 'shipment_readiness', arguments: { orderId } })
+    assert.notEqual(result.isError, true, JSON.stringify(result))
+    return JSON.parse((result.content as any)[0].text)
+  }
+
+  // Fresh pending order: stocked but nothing fulfilled yet. The Function
+  // returns the blocker and per-line progress without attempting a write.
+  const pending = await call('S-SO-77')
+  assert.equal(pending.ready, false)
+  assert.deepEqual(pending.reasons.map((r: any) => r.code), ['ORDER_NOT_FULLY_FULFILLED'])
+  assert.equal(pending.lines.length, 2)
+  assert.ok(pending.lines.every((line: any) => line.fulfilledQty === 0 && line.inStock))
+
+  // The same blocker the Action gate returns — query and enforcement agree.
+  const ship = await client.callTool({ name: 'ship_order', arguments: { orderId: 'S-SO-77' } })
+  assert.equal(JSON.parse((ship.content as any)[0].text).error.code, pending.reasons[0].code)
+
+  // Fulfil one of two lines: readiness still blocked, now with progress detail.
+  const firstLine = pending.lines[0]
+  await client.callTool({ name: 'fulfill_order_line', arguments: { lineId: firstLine.lineId, shipQty: firstLine.qty } })
+  const partial = await call('S-SO-77')
+  assert.equal(partial.ready, false)
+  assert.equal(partial.lines.filter((line: any) => line.fulfilled).length, 1)
+
+  // Complete the rest: ready, no reasons. No audit entry was written by any
+  // of these read calls — only the fulfil/ship attempts are audited.
+  for (const line of partial.lines.filter((l: any) => !l.fulfilled)) {
+    await client.callTool({ name: 'fulfill_order_line', arguments: { lineId: line.lineId, shipQty: line.qty } })
+  }
+  const ready = await call('S-SO-77')
+  assert.equal(ready.ready, true)
+  assert.deepEqual(ready.reasons, [])
+  assert.ok(rt.auditLog().every((entry) => entry.action !== 'shipmentReadiness'))
+
+  // Invalid params are refused before the function runs; unknown/hidden
+  // targets surface as a normal error, not a leak of existence.
+  const badParams = await client.callTool({ name: 'shipment_readiness', arguments: {} })
+  assert.equal(badParams.isError, true)
+  const missing = await client.callTool({ name: 'shipment_readiness', arguments: { orderId: 'NOPE' } })
+  assert.equal(missing.isError, true)
 })
 
 test('aggregate rejects property names the model does not define', async () => {
